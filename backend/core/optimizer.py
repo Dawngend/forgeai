@@ -18,6 +18,8 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from torch import nn
+
 logger = logging.getLogger(__name__)
 
 from backend.models.schemas import CandidateInfo, CandidateMetrics
@@ -89,6 +91,8 @@ class OptimizationOrchestrator:
             current_phase=OptimizationPhase.SEARCH,
         )
         _active_optimizations[optimization_id] = self.state
+        # Each candidate's current model, carried from distillation to benchmarking.
+        self._models: dict[str, nn.Module] = {}
 
     async def run(
         self,
@@ -184,6 +188,9 @@ class OptimizationOrchestrator:
                 "pareto_frontier": None,
                 "total_duration_s": round(time.time() - self.state.start_time, 2),
             }
+
+        finally:
+            self._models.clear()
 
     async def _run_phase(
         self,
@@ -289,8 +296,6 @@ class OptimizationOrchestrator:
             self._check_cancelled()
 
             try:
-                from torch import nn
-
                 from backend.core.architecture_search import build_model_from_config
 
                 config = {
@@ -310,6 +315,7 @@ class OptimizationOrchestrator:
                     train_loader=train_loader,
                     val_loader=val_loader,
                 )
+                self._models[candidate.id] = result.student_model
 
                 candidate.metrics = CandidateMetrics(
                     accuracy_top1=result.val_accuracy,
@@ -350,19 +356,9 @@ class OptimizationOrchestrator:
             self._check_cancelled()
 
             try:
-                from torch import nn
-
-                from backend.core.architecture_search import build_model_from_config
-
-                config = {
-                    "architecture_type": candidate.architecture,
-                    "variant": candidate.architecture,
-                    "input_size": 224 * 224 * 3,
-                }
-                model = build_model_from_config(config)
-
                 ratio = pruning_ratios[0] if pruning_ratios else 0.3
-                result = structured_pruning(model, ratio)
+                result = structured_pruning(self._models[candidate.id], ratio)
+                self._models[candidate.id] = result.model
 
                 if candidate.metrics:
                     candidate.params_m = round(
@@ -393,21 +389,11 @@ class OptimizationOrchestrator:
             self._check_cancelled()
 
             try:
-                from torch import nn
-
-                from backend.core.architecture_search import build_model_from_config
-
-                config = {
-                    "architecture_type": candidate.architecture,
-                    "variant": candidate.architecture,
-                    "input_size": 224 * 224 * 3,
-                }
-                model = build_model_from_config(config)
-
                 mode = quantization_modes[0] if quantization_modes else "int8"
                 q_config = QuantizationConfig(mode=mode, use_qat=False)
                 quantizer = ModelQuantizer(q_config)
-                quantizer.quantize(model)
+                result = quantizer.quantize(self._models[candidate.id])
+                self._models[candidate.id] = result.model
 
                 if candidate.metrics and mode in ("int8", "int4"):
                     reduction = 0.5 if mode == "int8" else 0.75
@@ -444,17 +430,7 @@ class OptimizationOrchestrator:
             self._check_cancelled()
 
             try:
-                from torch import nn
-
-                from backend.core.architecture_search import build_model_from_config
-
-                config = {
-                    "architecture_type": candidate.architecture,
-                    "variant": candidate.architecture,
-                    "input_size": 224 * 224 * 3,
-                }
-                model = build_model_from_config(config)
-                result = benchmark.run(model)
+                result = benchmark.run(self._models[candidate.id])
 
                 candidate.metrics = CandidateMetrics(
                     accuracy_top1=candidate.metrics.accuracy_top1 if candidate.metrics else 0.0,
