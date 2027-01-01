@@ -1,5 +1,6 @@
 """Regression tests for excluding failed benchmarks from optimization results."""
 
+import asyncio
 from dataclasses import replace
 from unittest.mock import AsyncMock, Mock
 
@@ -59,7 +60,7 @@ def tune(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
 @pytest.mark.parametrize(
     "invalid_latency", [0.0, -1.0, float("nan"), float("inf"), float("-inf")]
 )
-async def test_only_valid_benchmarks_reach_results(
+def test_only_valid_benchmarks_reach_results(
     monkeypatch: pytest.MonkeyPatch,
     candidates: list[CandidateInfo],
     tune: AsyncMock,
@@ -86,7 +87,7 @@ async def test_only_valid_benchmarks_reach_results(
     )
     orchestrator = OptimizationOrchestrator(JOB_ID, {"hardware_target": "cpu"})
 
-    result = await orchestrator.run()
+    result = asyncio.run(orchestrator.run())
 
     assert [candidate.id for candidate in orchestrator.state.candidates] == ["valid"]
     tune.assert_awaited_once_with([candidates[0]])
@@ -101,7 +102,7 @@ async def test_only_valid_benchmarks_reach_results(
     assert candidate["metrics"]["vram_gb"] == 0.0
 
 
-async def test_all_failed_benchmarks_fail_job(
+def test_all_failed_benchmarks_fail_job(
     monkeypatch: pytest.MonkeyPatch,
     candidates: list[CandidateInfo],
     tune: AsyncMock,
@@ -111,26 +112,29 @@ async def test_all_failed_benchmarks_fail_job(
         GPUBenchmark, "run", Mock(side_effect=RuntimeError("benchmark crashed"))
     )
 
-    async with aiosqlite.connect(":memory:") as db:
-        await db.executescript(database.SCHEMA)
-        await db.execute(
-            "INSERT INTO optimizations (id, model_id, hardware_target, status, created_at) "
-            "VALUES (?, 'model', 'cpu', 'running', CURRENT_TIMESTAMP)",
-            (JOB_ID,),
-        )
-        await db.commit()
-        monkeypatch.setattr(database, "_db", db)
+    async def run_job() -> None:
+        async with aiosqlite.connect(":memory:") as db:
+            await db.executescript(database.SCHEMA)
+            await db.execute(
+                "INSERT INTO optimizations (id, model_id, hardware_target, status, created_at) "
+                "VALUES (?, 'model', 'cpu', 'running', CURRENT_TIMESTAMP)",
+                (JOB_ID,),
+            )
+            await db.commit()
+            monkeypatch.setattr(database, "_db", db)
 
-        await _run_optimization_background(JOB_ID, {"hardware_target": "cpu"})
+            await _run_optimization_background(JOB_ID, {"hardware_target": "cpu"})
 
-        async with db.execute(
-            "SELECT status FROM optimizations WHERE id = ?", (JOB_ID,)
-        ) as cursor:
-            assert await cursor.fetchone() == ("failed",)
-        async with db.execute(
-            "SELECT id FROM candidates WHERE optimization_id = ?", (JOB_ID,)
-        ) as cursor:
-            assert await cursor.fetchall() == []
+            async with db.execute(
+                "SELECT status FROM optimizations WHERE id = ?", (JOB_ID,)
+            ) as cursor:
+                assert await cursor.fetchone() == ("failed",)
+            async with db.execute(
+                "SELECT id FROM candidates WHERE optimization_id = ?", (JOB_ID,)
+            ) as cursor:
+                assert await cursor.fetchall() == []
+
+    asyncio.run(run_job())
 
     assert "No valid benchmarks" in caplog.text
     assert not any(candidate.is_pareto_optimal for candidate in candidates)
