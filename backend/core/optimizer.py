@@ -8,6 +8,7 @@ and Pareto frontier computation.
 from __future__ import annotations
 
 import logging
+import math
 import time
 import uuid
 from collections.abc import Awaitable
@@ -112,7 +113,7 @@ class OptimizationOrchestrator:
             pareto_frontier, and total_duration_s.
 
         Raises:
-            RuntimeError: If the optimization is cancelled during execution.
+            RuntimeError: If no candidates have a valid benchmark.
         """
         self.state.start_time = time.time()
 
@@ -168,8 +169,6 @@ class OptimizationOrchestrator:
                     "duration_s": round(duration, 2),
                 })
 
-            _active_optimizations.pop(self.optimization_id, None)
-
             return {
                 "optimization_id": self.optimization_id,
                 "status": "completed",
@@ -180,7 +179,6 @@ class OptimizationOrchestrator:
             }
 
         except CancellationError:
-            _active_optimizations.pop(self.optimization_id, None)
             return {
                 "optimization_id": self.optimization_id,
                 "status": "cancelled",
@@ -188,8 +186,8 @@ class OptimizationOrchestrator:
                 "pareto_frontier": None,
                 "total_duration_s": round(time.time() - self.state.start_time, 2),
             }
-
         finally:
+            _active_optimizations.pop(self.optimization_id, None)
             self._models.clear()
 
     async def _run_phase(
@@ -414,43 +412,55 @@ class OptimizationOrchestrator:
             candidates: List of candidates to benchmark.
 
         Returns:
-            Updated list of candidates with benchmark metrics.
+            Successfully benchmarked candidates with finite, positive latency.
+
+        Raises:
+            RuntimeError: If no candidates have a valid benchmark.
         """
         from backend.core.benchmark import BenchmarkConfig, GPUBenchmark
 
         hardware_target = self.config.get("hardware_target", "mi300x")
-        config = BenchmarkConfig(
+        benchmark_config = BenchmarkConfig(
             hardware_target=hardware_target,
             iterations=self.config.get("benchmark_iterations", 100),
             warmup_iterations=self.config.get("benchmark_warmup_iterations", 10),
         )
-        benchmark = GPUBenchmark(config)
+        benchmark = GPUBenchmark(benchmark_config)
+        benchmarked: list[CandidateInfo] = []
 
         for candidate in candidates:
             self._check_cancelled()
 
             try:
                 result = benchmark.run(self._models[candidate.id])
+                latency_ms = result.latency_ms
+                if not math.isfinite(latency_ms) or latency_ms <= 0:
+                    logger.warning(
+                        "Skipping candidate %s with invalid benchmark latency: %s ms",
+                        candidate.id,
+                        latency_ms,
+                    )
+                    continue
 
                 candidate.metrics = CandidateMetrics(
                     accuracy_top1=candidate.metrics.accuracy_top1 if candidate.metrics else 0.0,
-                    latency_ms=result.latency_ms,
+                    latency_ms=latency_ms,
                     throughput_img_s=result.throughput_img_s,
                     vram_gb=result.vram_peak_gb,
                     flops_g=result.flops_g,
                 )
             except Exception:
                 logger.exception("Benchmark failed for candidate %s", candidate.id)
-                if candidate.metrics is None:
-                    candidate.metrics = CandidateMetrics(
-                        accuracy_top1=0.0,
-                        latency_ms=0.0,
-                        throughput_img_s=0.0,
-                        vram_gb=0.0,
-                        flops_g=0.0,
-                    )
+                continue
 
-        return candidates
+            benchmarked.append(candidate)
+
+        self.state.candidates = benchmarked
+        if not benchmarked:
+            raise RuntimeError(
+                "No valid benchmarks: no candidate had finite, positive latency"
+            )
+        return benchmarked
 
     async def _phase_pareto(
         self, candidates: list[CandidateInfo]
