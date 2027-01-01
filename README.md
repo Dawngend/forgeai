@@ -52,6 +52,19 @@ job_id = requests.post("http://localhost:8000/api/optimizations", json={
 requests.post("http://localhost:8000/api/exports", json={"optimization_id": job_id, "format": "onnx"})
 ```
 
+## Tests
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest tests -q
+```
+
+CI runs the same command on every push to `master` with the CPU build of PyTorch on Python 3.12.
+
+## Benchmarks
+
+No benchmark on an AMD MI300X is published in this repository. The MI300X figures in this README and in the API are hardware specifications, not measurements.
+
 ## Architecture
 
 ```
